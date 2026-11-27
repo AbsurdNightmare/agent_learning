@@ -6,6 +6,13 @@ type Message struct {
 	ReasoningContent string     `json:"reasoning_content,omitempty"`
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	Usage            *Usage     `json:"usage,omitempty"`
+}
+
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
 type FunctionCall struct {
@@ -36,6 +43,7 @@ type StreamChunk struct {
 	Choices []struct {
 		Delta Delta `json:"delta"`
 	} `json:"choices"`
+	Usage *Usage `json:"usage,omitempty"`
 }
 
 type Request struct {

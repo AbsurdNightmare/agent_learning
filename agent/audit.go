@@ -1,12 +1,13 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
-	"os"
+	"learning/config"
 	"time"
 )
 
-const auditPath = "audit.jsonl"
+const AuditKey = "audit_logs"
 
 type AuditLog struct {
 	Time     string `json:"time"`
@@ -24,16 +25,6 @@ func WriteAudit(log AuditLog) error {
 		return err
 	}
 
-	file, err := os.OpenFile(auditPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	_, err = file.Write(append(data, '\n'))
-	if err != nil {
-		return err
-	}
-
-	return nil
+	ctx := context.Background()
+	return config.Rdb.LPush(ctx, AuditKey, data).Err()
 }

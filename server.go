@@ -1,13 +1,15 @@
 package main
 
 import (
-	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"learning/agent"
+	"learning/config"
 	"learning/model"
+	"learning/tool"
 	"net/http"
-	"os"
+	"time"
 )
 
 func handleChat(w http.ResponseWriter, r *http.Request) {
@@ -24,11 +26,71 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a := agent.NewAgent(llmClient, agentTools)
+	graphID := fmt.Sprintf("graph-%d", time.Now().UnixNano())
+
+	coderStore := &agent.SessionStore{
+		RunID:        fmt.Sprintf("coder-%d", time.Now().UnixNano()),
+		CurrentState: agent.StateRunning,
+	}
+	opsStore := &agent.SessionStore{
+		RunID:        fmt.Sprintf("ops-%d", time.Now().UnixNano()),
+		CurrentState: agent.StateRunning,
+	}
+	ragStore := &agent.SessionStore{
+		RunID:        fmt.Sprintf("rag-%d", time.Now().UnixNano()),
+		CurrentState: agent.StateRunning,
+	}
+	reviewerStore := &agent.SessionStore{
+		RunID:        fmt.Sprintf("reviewer-%d", time.Now().UnixNano()),
+		CurrentState: agent.StateRunning,
+	}
+
+	reviewerPrompt := `你是一个高级审查员。请结合前面各个并行节点的执行结果，给用户一个完整的最终答复。`
+	coderPrompt := `你是一个高级开发工程师。请根据用户需求执行操作（如删除文件）。不要长篇大论，直接调用工具完成任务。`
+	opsPrompt := `你是一个服务器状态查询员，请调用工具查询指定的服务器状态。`
+	ragPrompt := `你是一个文档查询员，会从文档里面查询和问题有关的文件解决问题。`
+
+	opsTool := []tool.Tool{tool.NewGetServerStatusTool()}
+	ragTool := []tool.Tool{tool.NewSearchDocsTool(config.SearchClient, config.Corpus)}
+
+	coderNode := &agent.Node{
+		ID:      "Coder",
+		Session: agent.NewAgentSession(config.LLMClient, config.Tools, coderStore, coderPrompt),
+	}
+	opsNode := &agent.Node{
+		ID:      "OpsAgent",
+		Session: agent.NewAgentSession(config.LLMClient, opsTool, opsStore, opsPrompt),
+	}
+	ragNode := &agent.Node{
+		ID:      "RagAgent",
+		Session: agent.NewAgentSession(config.LLMClient, ragTool, ragStore, ragPrompt),
+	}
+	reviewerNode := &agent.Node{
+		ID:      "Reviewer",
+		Session: agent.NewAgentSession(config.LLMClient, []tool.Tool{}, reviewerStore, reviewerPrompt),
+	}
+
+	g := agent.NewGraph(
+		graphID,
+		[]*agent.Node{coderNode, opsNode, ragNode, reviewerNode},
+		map[string][]string{
+			"Coder":    {"OpsAgent", "RagAgent"},
+			"FanIn":    {"Reviewer"},
+			"Reviewer": {},
+		},
+	)
+
 	eventChan := make(chan model.AgentEvent)
 
 	go func() {
-		_ = a.Run(r.Context(), req.Query, eventChan)
+		eventChan <- model.AgentEvent{
+			Type:    "init",
+			Content: graphID,
+		}
+		err := g.Run(r.Context(), req.Query, eventChan)
+		if err != nil {
+			eventChan <- model.AgentEvent{Type: "error", Content: err.Error()}
+		}
 		close(eventChan)
 	}()
 
@@ -43,20 +105,27 @@ func handleResume(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		Decision string `json:"decision"`
+		RunID    string `json:"run_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	a := agent.NewAgent(llmClient, agentTools)
-	eventChan := make(chan model.AgentEvent)
+	g, err := agent.RestoreGraph(r.Context(), req.RunID, config.LLMClient, config.Tools)
+	if err != nil {
+		http.Error(w, "找不到该任务的图快照", http.StatusNotFound)
+		return
+	}
 
+	eventChan := make(chan model.AgentEvent)
 	go func() {
-		_ = a.Resume(r.Context(), req.Decision, eventChan)
+		err := g.ResumeGraph(r.Context(), req.Decision, eventChan)
+		if err != nil {
+			eventChan <- model.AgentEvent{Type: "error", Content: err.Error()}
+		}
 		close(eventChan)
 	}()
-
 	streamEvents(w, eventChan)
 }
 
@@ -66,20 +135,16 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	file, err := os.Open("audit.jsonl")
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte("[]"))
-		return
-	}
-	defer file.Close()
+	ctx := context.Background()
+	results, err := config.Rdb.LRange(ctx, agent.AuditKey, 0, 99).Result()
 
 	var logs []agent.AuditLog
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		var log agent.AuditLog
-		if err := json.Unmarshal(scanner.Bytes(), &log); err == nil {
-			logs = append(logs, log)
+	if err == nil {
+		for _, val := range results {
+			var log agent.AuditLog
+			if err := json.Unmarshal([]byte(val), &log); err == nil {
+				logs = append(logs, log)
+			}
 		}
 	}
 

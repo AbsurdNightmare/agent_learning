@@ -30,6 +30,10 @@ func NewClient(config Config) *Client {
 	}
 }
 
+func (c *Client) GetMCPPath() string {
+	return c.config.MCPPath
+}
+
 func (c *Client) Chat(ctx context.Context, messages []Message, tools []any, onDelta func(Delta)) (Message, error) {
 	res, err := c.send(ctx, messages, tools)
 	if err != nil {
@@ -88,6 +92,7 @@ func readStream(body io.Reader, onDelta func(Delta)) (Message, error) {
 	toolCallMap := make(map[int]*ToolCall)
 	var fullContent string
 	var fullReasoningContent string
+	var finalUsage *Usage
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -107,6 +112,10 @@ func readStream(body io.Reader, onDelta func(Delta)) (Message, error) {
 		}
 		if len(chunk.Choices) == 0 {
 			continue
+		}
+
+		if chunk.Usage != nil {
+			finalUsage = chunk.Usage
 		}
 
 		delta := chunk.Choices[0].Delta
@@ -156,5 +165,6 @@ func readStream(body io.Reader, onDelta func(Delta)) (Message, error) {
 		Content:          fullContent,
 		ReasoningContent: fullReasoningContent,
 		ToolCalls:        finalToolCalls,
+		Usage:            finalUsage,
 	}, nil
 }

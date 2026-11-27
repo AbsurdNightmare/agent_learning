@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 5s # 每 5 秒抓取一次数据
+
+scrape_configs:
+  - job_name: 'go-agent'
+    static_configs:
+      # 注意：如果你在 Windows 上用 Docker 跑 Prometheus，
+      # 要用 host.docker.internal 才能访问到你本机 Go 程序的 localhost:8080
+      - targets: ['host.docker.internal:8888']
