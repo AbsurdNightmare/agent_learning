@@ -55,19 +55,19 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 
 	coderNode := &agent.Node{
 		ID:      "Coder",
-		Session: agent.NewAgentSession(config.LLMClient, config.Tools, coderStore, coderPrompt),
+		Session: agent.NewAgentSession(config.LLMClient, config.Tools, coderStore, coderPrompt, "Coder"),
 	}
 	opsNode := &agent.Node{
 		ID:      "OpsAgent",
-		Session: agent.NewAgentSession(config.LLMClient, opsTool, opsStore, opsPrompt),
+		Session: agent.NewAgentSession(config.LLMClient, opsTool, opsStore, opsPrompt, "OpsAgent"),
 	}
 	ragNode := &agent.Node{
 		ID:      "RagAgent",
-		Session: agent.NewAgentSession(config.LLMClient, ragTool, ragStore, ragPrompt),
+		Session: agent.NewAgentSession(config.LLMClient, ragTool, ragStore, ragPrompt, "RagAgent"),
 	}
 	reviewerNode := &agent.Node{
 		ID:      "Reviewer",
-		Session: agent.NewAgentSession(config.LLMClient, []tool.Tool{}, reviewerStore, reviewerPrompt),
+		Session: agent.NewAgentSession(config.LLMClient, []tool.Tool{}, reviewerStore, reviewerPrompt, "Reviewer"),
 	}
 
 	g := agent.NewGraph(
@@ -82,12 +82,15 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 
 	eventChan := make(chan model.AgentEvent)
 
+	ctx, cancel := context.WithTimeout(r.Context(), time.Minute*3)
+	defer cancel()
+
 	go func() {
 		eventChan <- model.AgentEvent{
 			Type:    "init",
 			Content: graphID,
 		}
-		err := g.Run(r.Context(), req.Query, eventChan)
+		err := g.Run(ctx, req.Query, eventChan)
 		if err != nil {
 			eventChan <- model.AgentEvent{Type: "error", Content: err.Error()}
 		}
@@ -112,7 +115,18 @@ func handleResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	g, err := agent.RestoreGraph(r.Context(), req.RunID, config.LLMClient, config.Tools)
+	ctx, cancel := context.WithTimeout(r.Context(), time.Minute*3)
+	defer cancel()
+
+	lockKey := "lock:Resume:" + req.RunID
+	success, err := config.Rdb.SetNX(ctx, lockKey, "locked", time.Second*10).Result()
+	if err != nil || !success {
+		http.Error(w, "操作过于频繁，请勿重复提交", http.StatusTooManyRequests)
+		return
+	}
+	defer config.Rdb.Del(ctx, lockKey)
+
+	g, err := agent.RestoreGraph(ctx, req.RunID, config.LLMClient, config.Tools)
 	if err != nil {
 		http.Error(w, "找不到该任务的图快照", http.StatusNotFound)
 		return
@@ -120,7 +134,7 @@ func handleResume(w http.ResponseWriter, r *http.Request) {
 
 	eventChan := make(chan model.AgentEvent)
 	go func() {
-		err := g.ResumeGraph(r.Context(), req.Decision, eventChan)
+		err := g.ResumeGraph(ctx, req.Decision, eventChan)
 		if err != nil {
 			eventChan <- model.AgentEvent{Type: "error", Content: err.Error()}
 		}
@@ -166,9 +180,22 @@ func streamEvents(w http.ResponseWriter, ch <-chan model.AgentEvent) {
 	if !ok {
 		return
 	}
-	for evt := range ch {
-		data, _ := json.Marshal(evt)
-		fmt.Fprintf(w, "data: %s\n\n", data)
-		flusher.Flush()
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case evt, ok := <-ch:
+			if !ok {
+				return
+			}
+			data, _ := json.Marshal(evt)
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			flusher.Flush()
+		case <-ticker.C:
+			fmt.Fprintf(w, "data: ping\n\n")
+			flusher.Flush()
+		}
 	}
 }

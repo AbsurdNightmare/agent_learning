@@ -35,23 +35,55 @@ func (c *Client) GetMCPPath() string {
 }
 
 func (c *Client) Chat(ctx context.Context, messages []Message, tools []any, onDelta func(Delta)) (Message, error) {
-	res, err := c.send(ctx, messages, tools)
+	targetModel, fallbackModel := c.routeModel(tools)
+
+	fmt.Printf("\n[Gateway-Router] 选定模型: %s (URL: %s)\n", targetModel.Model, targetModel.URL)
+	res, err := c.sendWithRetry(ctx, targetModel, messages, tools)
+
+	needFallback := false
 	if err != nil {
-		return Message{}, err
+		needFallback = true
+	} else if res.StatusCode != http.StatusOK {
+		needFallback = true
 	}
-	defer res.Body.Close()
+
+	if needFallback && fallbackModel.Model != "" {
+		if err != nil {
+			fmt.Printf("[Gateway] %s 请求失败 (%v)，触发级联降级...\n", targetModel.Model, err)
+		} else {
+			fmt.Printf("[Gateway] %s 返回异常状态码 (%d)，触发级联降级...\n", targetModel.Model, res.StatusCode)
+			res.Body.Close()
+		}
+
+		fmt.Printf("🔄 [Gateway] 降级并请求备用模型: %s\n", fallbackModel.Model)
+		res, err = c.sendWithRetry(ctx, fallbackModel, messages, tools)
+
+		if err != nil {
+			return Message{}, fmt.Errorf("主备模型均请求失败: %v", err)
+		}
+	}
 
 	if res.StatusCode != http.StatusOK {
-		content, _ := io.ReadAll(res.Body)
-		return Message{}, fmt.Errorf("API报错，状态码: %d, 内容: %s", res.StatusCode, content)
+		return Message{}, fmt.Errorf("API报错，状态码: %d", res.StatusCode)
 	}
 
-	return readStream(res.Body, onDelta)
+	defer res.Body.Close()
+
+	msg, err := readStream(res.Body, onDelta)
+	if err != nil {
+		return msg, fmt.Errorf("流式解析失败: %v", err)
+	}
+
+	if msg.Content == "" && len(msg.ToolCalls) == 0 && !strings.Contains(ctx.Err().Error(), "canceled") {
+		fmt.Println("[Gateway] 模型返回了空内容")
+	}
+
+	return msg, nil
 }
 
-func (c *Client) send(ctx context.Context, messages []Message, tools []any) (*http.Response, error) {
+func (c *Client) sendWithRetry(ctx context.Context, cfg modelConfig, messages []Message, tools []any) (*http.Response, error) {
 	payload, err := json.Marshal(Request{
-		Model:    c.config.Model,
+		Model:    cfg.Model,
 		Messages: messages,
 		Tools:    tools,
 		Stream:   true,
@@ -61,12 +93,12 @@ func (c *Client) send(ctx context.Context, messages []Message, tools []any) (*ht
 	}
 
 	for range c.config.MaxRetries {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.config.BaseURL, bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL, bytes.NewReader(payload))
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
+		req.Header.Set("Authorization", "Bearer "+cfg.key)
 
 		res, err := c.http.Do(req)
 		if err == nil {
@@ -85,6 +117,16 @@ func (c *Client) send(ctx context.Context, messages []Message, tools []any) (*ht
 	}
 
 	return nil, errors.New("网络请求失败，超出最大重试次数")
+}
+
+func (c *Client) routeModel(tools []any) (modelConfig, modelConfig) {
+	if len(tools) > 0 {
+		fmt.Println("[Router] 检测到工具依赖，直接路由至主模型")
+		return c.config.PrimaryModel, c.config.FallbackModel
+	}
+
+	fmt.Println("[Router] 检测到纯文本对话，优先路由至小模型降本")
+	return c.config.FallbackModel, c.config.PrimaryModel
 }
 
 func readStream(body io.Reader, onDelta func(Delta)) (Message, error) {

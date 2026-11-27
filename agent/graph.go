@@ -66,7 +66,7 @@ func RestoreGraph(ctx context.Context, graphID string, client *model.Client, too
 	}
 
 	for nodeID, store := range snapshot.NodeStores {
-		session := NewAgentSession(client, tools, store, "")
+		session := NewAgentSession(client, tools, store, "", nodeID)
 		g.Nodes[nodeID] = &Node{
 			ID:      nodeID,
 			Session: session,
@@ -183,7 +183,7 @@ func (g *Graph) goNextNode(ctx context.Context, currentNode *Node, eventChan cha
 				return
 			}
 
-			eventChan <- model.AgentEvent{Type: "content", Content: "\n🏃 开始并行执行节点: " + nextNode.ID}
+			eventChan <- model.AgentEvent{Type: "content", Content: "\n🏃 开始并行执行节点: " + nextNode.ID, Node: nextNode.ID}
 			err := nextNode.Session.Run(ctx, input, eventChan)
 			if err != nil {
 				errChan <- err

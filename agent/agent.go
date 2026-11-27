@@ -34,6 +34,7 @@ const (
 )
 
 type AgentSession struct {
+	NodeID           string
 	client           *model.Client
 	tools            map[string]tool.Tool
 	schemas          []any
@@ -42,10 +43,11 @@ type AgentSession struct {
 	Store *SessionStore
 }
 
-func NewAgentSession(client *model.Client, tools []tool.Tool, store *SessionStore, customSystemPrompt string) *AgentSession {
+func NewAgentSession(client *model.Client, tools []tool.Tool, store *SessionStore, customSystemPrompt string, nodeID string) *AgentSession {
 	maxTokens, _ := strconv.Atoi(os.Getenv("MAX_CONTEXT_TOKENS"))
 
 	a := &AgentSession{
+		NodeID:           nodeID,
 		client:           client,
 		tools:            make(map[string]tool.Tool),
 		schemas:          tool.Schemas(tools),
@@ -76,7 +78,7 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 	for range maxSteps {
 		a.Store.Messages = a.CompressHistory(a.Store.Messages)
 
-		eventChan <- model.AgentEvent{Type: "thinking", Content: "开始请求模型..."}
+		eventChan <- model.AgentEvent{Type: "thinking", Content: "开始请求模型...", Node: a.NodeID}
 
 		ctx, llmSpan := tracer.Start(ctx, "LLM-Chat")
 
@@ -84,10 +86,10 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 
 		reply, err := a.client.Chat(ctx, a.Store.Messages, a.schemas, func(delta model.Delta) {
 			if delta.ReasoningContent != "" {
-				eventChan <- model.AgentEvent{Type: "thinking", Content: delta.ReasoningContent}
+				eventChan <- model.AgentEvent{Type: "thinking", Content: delta.ReasoningContent, Node: a.NodeID}
 			}
 			if delta.Content != "" {
-				eventChan <- model.AgentEvent{Type: "content", Content: delta.Content}
+				eventChan <- model.AgentEvent{Type: "content", Content: delta.Content, Node: a.NodeID}
 			}
 		})
 
@@ -127,7 +129,7 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 		a.Store.Messages = append(a.Store.Messages, reply)
 
 		if len(reply.ToolCalls) == 0 {
-			eventChan <- model.AgentEvent{Type: "done", Content: "本轮任务结束"}
+			eventChan <- model.AgentEvent{Type: "done", Content: "本轮任务结束", Node: a.NodeID}
 			return nil
 		}
 
@@ -136,19 +138,19 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 		}
 
 		for _, call := range reply.ToolCalls {
-			eventChan <- model.AgentEvent{Type: "tool_call", Content: "调用工具: " + call.Function.Name}
+			eventChan <- model.AgentEvent{Type: "tool_call", Content: "调用工具: " + call.Function.Name, Node: a.NodeID}
 
 			result, err := a.execute(ctx, call, a.Store.Messages, eventChan)
 			if err != nil {
 				if errors.Is(err, ErrInterrupted) {
-					eventChan <- model.AgentEvent{Type: "interrupted", Content: "触发审批，等待恢复"}
+					eventChan <- model.AgentEvent{Type: "interrupted", Content: "触发审批，等待恢复", Node: a.NodeID}
 					return ErrInterrupted
 				}
 
 				result = fmt.Sprintf("工具执行失败: %v\n", err)
 			}
 
-			eventChan <- model.AgentEvent{Type: "tool_result", Content: result}
+			eventChan <- model.AgentEvent{Type: "tool_result", Content: result, Node: a.NodeID}
 			a.Store.Messages = append(a.Store.Messages, model.Message{
 				Role:       "tool",
 				Content:    result,
@@ -199,6 +201,7 @@ func (a *AgentSession) execute(ctx context.Context, call model.ToolCall, message
 				"tool": t.Info().Name,
 				"args": call.Function.Arguments,
 			},
+			Node: a.NodeID,
 		}
 
 		a.Store.CurrentState = StatePendingApproval

@@ -8,41 +8,57 @@ import (
 	"github.com/joho/godotenv"
 )
 
+type modelConfig struct {
+	URL   string
+	Model string
+	key   string
+}
+
 type Config struct {
-	BaseURL    string
-	APIKey     string
-	Model      string
+	PrimaryModel  modelConfig
+	FallbackModel modelConfig
+
 	Timeout    time.Duration
 	MaxRetries int
 	MCPPath    string
 }
 
-func NewConfig(baseURL, apiKey, modelName, mcpPath string) Config {
+func NewConfig(primaryModel, fallbackModel modelConfig, mcpPath string) Config {
 	return Config{
-		BaseURL:    baseURL,
-		APIKey:     apiKey,
-		Model:      modelName,
-		Timeout:    15 * time.Second,
-		MaxRetries: 10,
-		MCPPath:    mcpPath,
+		PrimaryModel:  primaryModel,
+		FallbackModel: fallbackModel,
+		Timeout:       0,
+		MaxRetries:    10,
+		MCPPath:       mcpPath,
 	}
 }
 
 func LoadConfig() (Config, error) {
 	_ = godotenv.Load()
-	config := NewConfig(os.Getenv("LLM_URL"), os.Getenv("LLM_API_KEY"), os.Getenv("LLM_MODEL"), os.Getenv("MCP_PATH"))
+	primaryModel := modelConfig{
+		os.Getenv("PRIMARY_URL"),
+		os.Getenv("PRIMARY_MODEL"),
+		os.Getenv("PRIMARY_KEY"),
+	}
+	fallbackModel := modelConfig{
+		os.Getenv("FALLBACK_URL"),
+		os.Getenv("FALLBACK_MODEL"),
+		os.Getenv("FALLBACK_KEY"),
+	}
+	config := NewConfig(
+		primaryModel,
+		fallbackModel,
+		os.Getenv("MCP_PATH"),
+	)
 	return config, config.Validate()
 }
 
 func (c Config) Validate() error {
-	if c.BaseURL == "" {
-		return errors.New("缺少 LLM_URL 配置")
+	if c.PrimaryModel.Model == "" {
+		return errors.New("缺少 PRIMARY_MODEL 配置")
 	}
-	if c.APIKey == "" {
-		return errors.New("缺少 LLM_API_KEY 配置")
-	}
-	if c.Model == "" {
-		return errors.New("缺少 LLM_MODEL 配置")
+	if c.FallbackModel.Model == "" {
+		return errors.New("缺少 FALLBACK_MODEL 配置")
 	}
 	if c.MCPPath == "" {
 		return errors.New("缺少 MCP_PATH 配置")

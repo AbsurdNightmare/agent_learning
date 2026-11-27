@@ -57,4 +57,5 @@ type AgentEvent struct {
 	Type    string `json:"type"`
 	Content string `json:"content"`
 	Data    any    `json:"data,omitempty"`
+	Node    string `json:"node,omitempty"`
 }
