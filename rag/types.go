@@ -1,4 +1,4 @@
-package search
+package rag
 
 type EmbeddingRequest struct {
 	Model string   `json:"model"`

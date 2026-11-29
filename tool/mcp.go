@@ -21,7 +21,7 @@ func (m *MCPTool) Info() ToolInfo {
 
 	needsApproval := strings.Contains(m.McpObj.Description, "[require_approval:true]")
 
-	cleanDesc := strings.ReplaceAll(m.McpObj.Description, "[requires_approval:true]", "")
+	cleanDesc := strings.ReplaceAll(m.McpObj.Description, "[require_approval:true]", "")
 
 	return ToolInfo{
 		Name:            m.McpObj.Name,

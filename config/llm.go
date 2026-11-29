@@ -2,17 +2,17 @@ package config
 
 import (
 	"fmt"
-	"learning/model"
+	"learning/llm"
 )
 
-var LLMClient *model.Client
+var LLMClient *llm.Client
 
 func InitLLM() error {
-	llmConfig, err := model.LoadConfig()
+	llmConfig, err := llm.LoadConfig()
 	if err != nil {
 		return err
 	}
-	LLMClient = model.NewClient(llmConfig)
+	LLMClient = llm.NewClient(llmConfig)
 	fmt.Println("[配置] LLM 配置成功")
 	return nil
 }

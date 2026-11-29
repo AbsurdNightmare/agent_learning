@@ -2,15 +2,230 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"learning/agent"
 	"learning/config"
-	"learning/model"
+	"learning/llm"
+	"learning/rag"
 	"learning/tool"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
+
+const maxUploadBytes = 30 << 20
+
+var toolPool map[string]tool.Tool
+
+func toolsForNode(nodeID string) []tool.Tool {
+	for _, n := range config.Workflow.Nodes {
+		if n.ID != nodeID {
+			continue
+		}
+		var selected []tool.Tool
+		for _, name := range n.Tools {
+			if t, ok := toolPool[name]; ok {
+				selected = append(selected, t)
+			} else {
+				fmt.Printf("[警告] 节点 %s 配置了不存在的工具: %s\n", n.ID, name)
+			}
+		}
+		return selected
+	}
+	return nil
+}
+
+type modelConfigRequest struct {
+	PrimaryURL    string `json:"primary_url"`
+	PrimaryKey    string `json:"primary_key"`
+	PrimaryModel  string `json:"primary_model"`
+	FallbackURL   string `json:"fallback_url"`
+	FallbackKey   string `json:"fallback_key"`
+	FallbackModel string `json:"fallback_model"`
+}
+
+func (c modelConfigRequest) client() *llm.Client {
+	if c.PrimaryKey == "" {
+		fmt.Println("[Server] 使用系统默认模型配置")
+		return config.LLMClient
+	}
+
+	fmt.Println("[Server] 使用用户自定义模型配置")
+	return llm.NewClient(llm.Config{
+		PrimaryModel: llm.ModelConfig{
+			URL:   c.PrimaryURL,
+			Key:   c.PrimaryKey,
+			Model: c.PrimaryModel,
+		},
+		FallbackModel: llm.ModelConfig{
+			URL:   c.FallbackURL,
+			Key:   c.FallbackKey,
+			Model: c.FallbackModel,
+		},
+		Timeout:    0,
+		MaxRetries: 3,
+		MCPPath:    config.LLMClient.GetMCPPath(),
+	})
+}
+
+func handleUpload(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Upload-Token")
+
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "仅支持 POST 上传", http.StatusMethodNotAllowed)
+		return
+	}
+	if token := os.Getenv("UPLOAD_TOKEN"); token != "" && !validUploadToken(r, token) {
+		http.Error(w, "未授权", http.StatusUnauthorized)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		http.Error(w, "文件过大或格式错误", http.StatusBadRequest)
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+
+	file, handler, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "获取文件失败", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	name := sanitizeFilename(handler.Filename)
+	if name == "" {
+		http.Error(w, "文件名不合法", http.StatusBadRequest)
+		return
+	}
+	if !rag.IsSupportedDocument(name) {
+		http.Error(w, "仅支持 .md 或 .txt 文档", http.StatusBadRequest)
+		return
+	}
+
+	dir := rag.DocsDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		http.Error(w, "创建文档目录失败", http.StatusInternalServerError)
+		return
+	}
+
+	tmp, err := os.CreateTemp(dir, ".upload-*.tmp")
+	if err != nil {
+		http.Error(w, "保存文件失败", http.StatusInternalServerError)
+		return
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			os.Remove(tmpName)
+		}
+	}()
+
+	written, copyErr := io.Copy(tmp, file)
+	if copyErr != nil {
+		tmp.Close()
+		http.Error(w, "写入文件失败", http.StatusInternalServerError)
+		return
+	}
+	if written == 0 {
+		tmp.Close()
+		http.Error(w, "文件内容为空", http.StatusBadRequest)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		http.Error(w, "写入文件失败", http.StatusInternalServerError)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		http.Error(w, "写入文件失败", http.StatusInternalServerError)
+		return
+	}
+
+	finalPath := filepath.Join(dir, name)
+	if err := os.Rename(tmpName, finalPath); err != nil {
+		http.Error(w, "保存文件失败", http.StatusInternalServerError)
+		return
+	}
+	renamed = true
+
+	newCorpus, err := rag.LoadCorpus()
+	if err != nil {
+		http.Error(w, "热更新知识库失败: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	index := rag.BuildIndex(r.Context(), config.SearchClient, newCorpus)
+	config.SetCorpus(newCorpus, index)
+	if tool.SearchTool != nil {
+		tool.SearchTool.UpdateIndex(index)
+	}
+
+	rel := filepath.ToSlash(name)
+	found := false
+	for _, doc := range newCorpus {
+		if doc.Name == rel {
+			found = true
+			break
+		}
+	}
+	if !found {
+		http.Error(w, "文件已保存，但未能加入知识库，请检查 DOCS_PATH 配置", http.StatusInternalServerError)
+		return
+	}
+
+	fmt.Printf("✅ 文档上传成功: %s，知识库已更新（%d 篇文档）\n", name, len(newCorpus))
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintf(w, "上传成功，知识库已更新（共 %d 篇文档，%d 篇已生成向量）", len(newCorpus), index.EmbeddingCount())
+}
+
+func sanitizeFilename(name string) string {
+	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	if name == "." || name == ".." {
+		return ""
+	}
+	return name
+}
+
+func validUploadToken(r *http.Request, token string) bool {
+	got := r.Header.Get("X-Upload-Token")
+	if got == "" {
+		got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
+}
+
+func handleClearHistory(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS")
+	if r.Method == http.MethodOptions {
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		http.Error(w, "仅支持 POST / DELETE", http.StatusMethodNotAllowed)
+		return
+	}
+
+	err := config.Rdb.Del(r.Context(), agent.AuditKey).Err()
+	if err != nil {
+		http.Error(w, "清空失败", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("已清空"))
+}
 
 func handleChat(w http.ResponseWriter, r *http.Request) {
 	setupSSE(w, r)
@@ -19,80 +234,44 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Query string `json:"query"`
+		Query  string             `json:"query"`
+		Config modelConfigRequest `json:"config"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
+	requestClient := req.Config.client()
+
 	graphID := fmt.Sprintf("graph-%d", time.Now().UnixNano())
 
-	coderStore := &agent.SessionStore{
-		RunID:        fmt.Sprintf("coder-%d", time.Now().UnixNano()),
-		CurrentState: agent.StateRunning,
-	}
-	opsStore := &agent.SessionStore{
-		RunID:        fmt.Sprintf("ops-%d", time.Now().UnixNano()),
-		CurrentState: agent.StateRunning,
-	}
-	ragStore := &agent.SessionStore{
-		RunID:        fmt.Sprintf("rag-%d", time.Now().UnixNano()),
-		CurrentState: agent.StateRunning,
-	}
-	reviewerStore := &agent.SessionStore{
-		RunID:        fmt.Sprintf("reviewer-%d", time.Now().UnixNano()),
-		CurrentState: agent.StateRunning,
+	var nodes []*agent.Node
+	for _, n := range config.Workflow.Nodes {
+		store := &agent.SessionStore{
+			RunID:        fmt.Sprintf("%s-%d", n.ID, time.Now().UnixNano()),
+			CurrentState: agent.StateRunning,
+		}
+
+		session := agent.NewAgentSession(requestClient, toolsForNode(n.ID), store, n.Prompt, n.ID)
+		nodes = append(nodes, &agent.Node{ID: n.ID, Session: session})
 	}
 
-	reviewerPrompt := `你是一个高级审查员。请结合前面各个并行节点的执行结果，给用户一个完整的最终答复。`
-	coderPrompt := `你是一个高级开发工程师。请根据用户需求执行操作（如删除文件）。不要长篇大论，直接调用工具完成任务。`
-	opsPrompt := `你是一个服务器状态查询员，请调用工具查询指定的服务器状态。`
-	ragPrompt := `你是一个文档查询员，会从文档里面查询和问题有关的文件解决问题。`
+	g := agent.NewGraph(graphID, nodes, config.Workflow.Transitions)
 
-	opsTool := []tool.Tool{tool.NewGetServerStatusTool()}
-	ragTool := []tool.Tool{tool.NewSearchDocsTool(config.SearchClient, config.Corpus)}
-
-	coderNode := &agent.Node{
-		ID:      "Coder",
-		Session: agent.NewAgentSession(config.LLMClient, config.Tools, coderStore, coderPrompt, "Coder"),
-	}
-	opsNode := &agent.Node{
-		ID:      "OpsAgent",
-		Session: agent.NewAgentSession(config.LLMClient, opsTool, opsStore, opsPrompt, "OpsAgent"),
-	}
-	ragNode := &agent.Node{
-		ID:      "RagAgent",
-		Session: agent.NewAgentSession(config.LLMClient, ragTool, ragStore, ragPrompt, "RagAgent"),
-	}
-	reviewerNode := &agent.Node{
-		ID:      "Reviewer",
-		Session: agent.NewAgentSession(config.LLMClient, []tool.Tool{}, reviewerStore, reviewerPrompt, "Reviewer"),
-	}
-
-	g := agent.NewGraph(
-		graphID,
-		[]*agent.Node{coderNode, opsNode, ragNode, reviewerNode},
-		map[string][]string{
-			"Coder":    {"OpsAgent", "RagAgent"},
-			"FanIn":    {"Reviewer"},
-			"Reviewer": {},
-		},
-	)
-
-	eventChan := make(chan model.AgentEvent)
+	eventChan := make(chan llm.AgentEvent, 32)
 
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute*3)
 	defer cancel()
 
 	go func() {
-		eventChan <- model.AgentEvent{
+		eventChan <- llm.AgentEvent{
 			Type:    "init",
 			Content: graphID,
 		}
 		err := g.Run(ctx, req.Query, eventChan)
 		if err != nil {
-			eventChan <- model.AgentEvent{Type: "error", Content: err.Error()}
+			eventChan <- llm.AgentEvent{Type: "error", Content: err.Error()}
 		}
 		close(eventChan)
 	}()
@@ -107,8 +286,9 @@ func handleResume(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Decision string `json:"decision"`
-		RunID    string `json:"run_id"`
+		Decision string             `json:"decision"`
+		RunID    string             `json:"run_id"`
+		Config   modelConfigRequest `json:"config"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -126,17 +306,17 @@ func handleResume(w http.ResponseWriter, r *http.Request) {
 	}
 	defer config.Rdb.Del(ctx, lockKey)
 
-	g, err := agent.RestoreGraph(ctx, req.RunID, config.LLMClient, config.Tools)
+	g, err := agent.RestoreGraph(ctx, req.RunID, req.Config.client(), toolsForNode)
 	if err != nil {
 		http.Error(w, "找不到该任务的图快照", http.StatusNotFound)
 		return
 	}
 
-	eventChan := make(chan model.AgentEvent)
+	eventChan := make(chan llm.AgentEvent, 32)
 	go func() {
 		err := g.ResumeGraph(ctx, req.Decision, eventChan)
 		if err != nil {
-			eventChan <- model.AgentEvent{Type: "error", Content: err.Error()}
+			eventChan <- llm.AgentEvent{Type: "error", Content: err.Error()}
 		}
 		close(eventChan)
 	}()
@@ -151,14 +331,16 @@ func handleHistory(w http.ResponseWriter, r *http.Request) {
 
 	ctx := context.Background()
 	results, err := config.Rdb.LRange(ctx, agent.AuditKey, 0, 99).Result()
+	if err != nil {
+		http.Error(w, "读取历史记录失败", http.StatusInternalServerError)
+		return
+	}
 
 	var logs []agent.AuditLog
-	if err == nil {
-		for _, val := range results {
-			var log agent.AuditLog
-			if err := json.Unmarshal([]byte(val), &log); err == nil {
-				logs = append(logs, log)
-			}
+	for _, val := range results {
+		var log agent.AuditLog
+		if err := json.Unmarshal([]byte(val), &log); err == nil {
+			logs = append(logs, log)
 		}
 	}
 
@@ -175,7 +357,7 @@ func setupSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
 }
 
-func streamEvents(w http.ResponseWriter, ch <-chan model.AgentEvent) {
+func streamEvents(w http.ResponseWriter, ch <-chan llm.AgentEvent) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return

@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
@@ -14,8 +15,13 @@ import (
 var TracerProvider *sdktrace.TracerProvider
 
 func InitTracerProvider() error {
+	endpoint := os.Getenv("OTEL_ENDPOINT")
+	if endpoint == "" {
+		endpoint = "localhost:4318"
+	}
+
 	exporter, err := otlptracehttp.New(context.Background(),
-		otlptracehttp.WithEndpoint("localhost:4318"),
+		otlptracehttp.WithEndpoint(endpoint),
 		otlptracehttp.WithInsecure(),
 	)
 	if err != nil {

@@ -1,4 +1,4 @@
-package model
+package llm
 
 import (
 	"bufio"
@@ -40,12 +40,7 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []any, onDe
 	fmt.Printf("\n[Gateway-Router] 选定模型: %s (URL: %s)\n", targetModel.Model, targetModel.URL)
 	res, err := c.sendWithRetry(ctx, targetModel, messages, tools)
 
-	needFallback := false
-	if err != nil {
-		needFallback = true
-	} else if res.StatusCode != http.StatusOK {
-		needFallback = true
-	}
+	needFallback := err != nil || res.StatusCode != http.StatusOK
 
 	if needFallback && fallbackModel.Model != "" {
 		if err != nil {
@@ -63,6 +58,10 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []any, onDe
 		}
 	}
 
+	if err != nil {
+		return Message{}, fmt.Errorf("模型请求失败: %w", err)
+	}
+
 	if res.StatusCode != http.StatusOK {
 		return Message{}, fmt.Errorf("API报错，状态码: %d", res.StatusCode)
 	}
@@ -74,19 +73,22 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []any, onDe
 		return msg, fmt.Errorf("流式解析失败: %v", err)
 	}
 
-	if msg.Content == "" && len(msg.ToolCalls) == 0 && !strings.Contains(ctx.Err().Error(), "canceled") {
+	if msg.Content == "" && len(msg.ToolCalls) == 0 && ctx.Err() == nil {
 		fmt.Println("[Gateway] 模型返回了空内容")
 	}
 
 	return msg, nil
 }
 
-func (c *Client) sendWithRetry(ctx context.Context, cfg modelConfig, messages []Message, tools []any) (*http.Response, error) {
+func (c *Client) sendWithRetry(ctx context.Context, cfg ModelConfig, messages []Message, tools []any) (*http.Response, error) {
 	payload, err := json.Marshal(Request{
 		Model:    cfg.Model,
 		Messages: messages,
 		Tools:    tools,
 		Stream:   true,
+		StreamOptions: &StreamOptions{
+			IncludeUsage: true,
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -98,7 +100,7 @@ func (c *Client) sendWithRetry(ctx context.Context, cfg modelConfig, messages []
 			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+cfg.key)
+		req.Header.Set("Authorization", "Bearer "+cfg.Key)
 
 		res, err := c.http.Do(req)
 		if err == nil {
@@ -119,7 +121,7 @@ func (c *Client) sendWithRetry(ctx context.Context, cfg modelConfig, messages []
 	return nil, errors.New("网络请求失败，超出最大重试次数")
 }
 
-func (c *Client) routeModel(tools []any) (modelConfig, modelConfig) {
+func (c *Client) routeModel(tools []any) (ModelConfig, ModelConfig) {
 	if len(tools) > 0 {
 		fmt.Println("[Router] 检测到工具依赖，直接路由至主模型")
 		return c.config.PrimaryModel, c.config.FallbackModel
@@ -131,6 +133,8 @@ func (c *Client) routeModel(tools []any) (modelConfig, modelConfig) {
 
 func readStream(body io.Reader, onDelta func(Delta)) (Message, error) {
 	scanner := bufio.NewScanner(body)
+
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	toolCallMap := make(map[int]*ToolCall)
 	var fullContent string
 	var fullReasoningContent string
@@ -138,11 +142,11 @@ func readStream(body io.Reader, onDelta func(Delta)) (Message, error) {
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		if line == "" || !strings.HasPrefix(line, "data: ") {
+		if line == "" || !strings.HasPrefix(line, "data:") {
 			continue
 		}
 
-		dataStr := strings.TrimPrefix(line, "data: ")
+		dataStr := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if dataStr == "[DONE]" {
 			break
 		}
@@ -152,12 +156,12 @@ func readStream(body io.Reader, onDelta func(Delta)) (Message, error) {
 			fmt.Println("解析单行失败:", err)
 			continue
 		}
-		if len(chunk.Choices) == 0 {
-			continue
-		}
 
 		if chunk.Usage != nil {
 			finalUsage = chunk.Usage
+		}
+		if len(chunk.Choices) == 0 {
+			continue
 		}
 
 		delta := chunk.Choices[0].Delta

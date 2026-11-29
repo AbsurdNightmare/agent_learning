@@ -8,18 +8,18 @@ import (
 	"learning/config"
 	"time"
 
-	"learning/model"
+	"learning/llm"
 
 	"github.com/redis/go-redis/v9"
 )
 
 type SessionStore struct {
-	RunID           string          `json:"run_id"`
-	StepID          int             `json:"step_id"`
-	CurrentState    AgentState      `json:"current_state"`
-	Messages        []model.Message `json:"messages"`
-	PendingToolCall model.ToolCall  `json:"pending_tool_call"`
-	TotalTokens     int             `json:"total_tokens"`
+	RunID           string        `json:"run_id"`
+	StepID          int           `json:"step_id"`
+	CurrentState    AgentState    `json:"current_state"`
+	Messages        []llm.Message `json:"messages"`
+	PendingToolCall llm.ToolCall  `json:"pending_tool_call"`
+	TotalTokens     int           `json:"total_tokens"`
 }
 
 func LoadSession(ctx context.Context, runID string) (*SessionStore, error) {

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"learning/config"
-	"learning/model"
+	"learning/llm"
 	"learning/monitoring"
 	"learning/tool"
 	"os"
@@ -35,7 +35,7 @@ const (
 
 type AgentSession struct {
 	NodeID           string
-	client           *model.Client
+	client           *llm.Client
 	tools            map[string]tool.Tool
 	schemas          []any
 	maxContextTokens int
@@ -43,7 +43,7 @@ type AgentSession struct {
 	Store *SessionStore
 }
 
-func NewAgentSession(client *model.Client, tools []tool.Tool, store *SessionStore, customSystemPrompt string, nodeID string) *AgentSession {
+func NewAgentSession(client *llm.Client, tools []tool.Tool, store *SessionStore, customSystemPrompt string, nodeID string) *AgentSession {
 	maxTokens, _ := strconv.Atoi(os.Getenv("MAX_CONTEXT_TOKENS"))
 
 	a := &AgentSession{
@@ -63,12 +63,12 @@ func NewAgentSession(client *model.Client, tools []tool.Tool, store *SessionStor
 		if customSystemPrompt != "" {
 			prompt = customSystemPrompt
 		}
-		a.Store.Messages = append(a.Store.Messages, model.Message{Role: "system", Content: prompt})
+		a.Store.Messages = append(a.Store.Messages, llm.Message{Role: "system", Content: prompt})
 	}
 	return a
 }
 
-func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEvent) error {
+func (a *AgentSession) loop(ctx context.Context, eventChan chan<- llm.AgentEvent) error {
 	tracer := otel.Tracer("AgentSession")
 	ctx, sessionSpan := tracer.Start(ctx, "Node-"+a.Store.RunID)
 	defer sessionSpan.End()
@@ -78,38 +78,45 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 	for range maxSteps {
 		a.Store.Messages = a.CompressHistory(a.Store.Messages)
 
-		eventChan <- model.AgentEvent{Type: "thinking", Content: "开始请求模型...", Node: a.NodeID}
+		eventChan <- llm.AgentEvent{Type: "thinking", Content: "开始请求模型...", Node: a.NodeID}
 
-		ctx, llmSpan := tracer.Start(ctx, "LLM-Chat")
+		llmCtx, llmSpan := tracer.Start(ctx, "LLM-Chat")
 
 		startTime := time.Now()
 
-		reply, err := a.client.Chat(ctx, a.Store.Messages, a.schemas, func(delta model.Delta) {
+		reply, err := a.client.Chat(llmCtx, a.Store.Messages, a.schemas, func(delta llm.Delta) {
+			if a.NodeID == "Router" {
+				fmt.Print(delta.Content)
+				return
+			}
+
 			if delta.ReasoningContent != "" {
-				eventChan <- model.AgentEvent{Type: "thinking", Content: delta.ReasoningContent, Node: a.NodeID}
+				eventChan <- llm.AgentEvent{Type: "thinking", Content: delta.ReasoningContent, Node: a.NodeID}
 			}
 			if delta.Content != "" {
-				eventChan <- model.AgentEvent{Type: "content", Content: delta.Content, Node: a.NodeID}
+				eventChan <- llm.AgentEvent{Type: "content", Content: delta.Content, Node: a.NodeID}
 			}
 		})
 
 		duration := time.Since(startTime).Seconds()
-		monitoring.LLMRequestDuration.WithLabelValues(a.Store.RunID).Observe(duration)
+		monitoring.LLMRequestDuration.WithLabelValues(a.NodeID).Observe(duration)
 
 		if err != nil {
+			llmSpan.End()
 			if errors.Is(err, context.DeadlineExceeded) {
 				return errors.New("Agent 任务请求超时，强制终止！")
 			}
-			monitoring.LLMRequestTotal.WithLabelValues(a.Store.RunID, "error").Inc()
+			monitoring.LLMRequestTotal.WithLabelValues(a.NodeID, "error").Inc()
 			return err
 		}
 
-		monitoring.LLMRequestTotal.WithLabelValues(a.Store.RunID, "success").Inc()
+		monitoring.LLMRequestTotal.WithLabelValues(a.NodeID, "success").Inc()
 
 		llmSpan.SetAttributes(attribute.String("gen_ai.system", "deepseek"))
 		llmSpan.SetAttributes(attribute.String("gen_ai.request.model", "deepseek-chat"))
 
-		if reply.Content != "" {
+
+		if reply.Usage != nil {
 			llmSpan.SetAttributes(
 				attribute.Int("gen_ai.usage.input_tokens", reply.Usage.PromptTokens),
 				attribute.Int("gen_ai.usage.output_tokens", reply.Usage.CompletionTokens),
@@ -117,11 +124,8 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 			)
 
 			a.Store.TotalTokens += reply.Usage.TotalTokens
-		}
-
-		if reply.Usage != nil {
-			monitoring.LLMTokenUsageTotal.WithLabelValues(a.Store.RunID, "input").Add(float64(reply.Usage.PromptTokens))
-			monitoring.LLMTokenUsageTotal.WithLabelValues(a.Store.RunID, "output").Add(float64(reply.Usage.CompletionTokens))
+			monitoring.LLMTokenUsageTotal.WithLabelValues(a.NodeID, "input").Add(float64(reply.Usage.PromptTokens))
+			monitoring.LLMTokenUsageTotal.WithLabelValues(a.NodeID, "output").Add(float64(reply.Usage.CompletionTokens))
 		}
 
 		llmSpan.End()
@@ -129,7 +133,7 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 		a.Store.Messages = append(a.Store.Messages, reply)
 
 		if len(reply.ToolCalls) == 0 {
-			eventChan <- model.AgentEvent{Type: "done", Content: "本轮任务结束", Node: a.NodeID}
+			eventChan <- llm.AgentEvent{Type: "done", Content: "本轮任务结束", Node: a.NodeID}
 			return nil
 		}
 
@@ -138,20 +142,20 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 		}
 
 		for _, call := range reply.ToolCalls {
-			eventChan <- model.AgentEvent{Type: "tool_call", Content: "调用工具: " + call.Function.Name, Node: a.NodeID}
+			eventChan <- llm.AgentEvent{Type: "tool_call", Content: "调用工具: " + call.Function.Name, Node: a.NodeID}
 
 			result, err := a.execute(ctx, call, a.Store.Messages, eventChan)
 			if err != nil {
 				if errors.Is(err, ErrInterrupted) {
-					eventChan <- model.AgentEvent{Type: "interrupted", Content: "触发审批，等待恢复", Node: a.NodeID}
+					eventChan <- llm.AgentEvent{Type: "interrupted", Content: "触发审批，等待恢复", Node: a.NodeID}
 					return ErrInterrupted
 				}
 
 				result = fmt.Sprintf("工具执行失败: %v\n", err)
 			}
 
-			eventChan <- model.AgentEvent{Type: "tool_result", Content: result, Node: a.NodeID}
-			a.Store.Messages = append(a.Store.Messages, model.Message{
+			eventChan <- llm.AgentEvent{Type: "tool_result", Content: result, Node: a.NodeID}
+			a.Store.Messages = append(a.Store.Messages, llm.Message{
 				Role:       "tool",
 				Content:    result,
 				ToolCallID: call.ID,
@@ -162,12 +166,12 @@ func (a *AgentSession) loop(ctx context.Context, eventChan chan<- model.AgentEve
 	return errors.New("超出最大重试限制，强制终止")
 }
 
-func (a *AgentSession) Run(ctx context.Context, input string, eventChan chan<- model.AgentEvent) error {
-	a.Store.Messages = append(a.Store.Messages, model.Message{Role: "user", Content: input})
+func (a *AgentSession) Run(ctx context.Context, input string, eventChan chan<- llm.AgentEvent) error {
+	a.Store.Messages = append(a.Store.Messages, llm.Message{Role: "user", Content: input})
 	return a.loop(ctx, eventChan)
 }
 
-func (a *AgentSession) execute(ctx context.Context, call model.ToolCall, messages []model.Message, eventChan chan<- model.AgentEvent) (string, error) {
+func (a *AgentSession) execute(ctx context.Context, call llm.ToolCall, messages []llm.Message, eventChan chan<- llm.AgentEvent) (string, error) {
 	t, exists := a.tools[call.Function.Name]
 	if !exists {
 		return "", fmt.Errorf("不存在的工具: %s", call.Function.Name)
@@ -194,7 +198,7 @@ func (a *AgentSession) execute(ctx context.Context, call model.ToolCall, message
 			return "", err
 		}
 
-		eventChan <- model.AgentEvent{
+		eventChan <- llm.AgentEvent{
 			Type:    "interrupted",
 			Content: "检测到高危操作，需人工介入",
 			Data: map[string]string{
@@ -212,7 +216,7 @@ func (a *AgentSession) execute(ctx context.Context, call model.ToolCall, message
 	return t.Execute(ctx, call.Function.Arguments)
 }
 
-func (a *AgentSession) Resume(ctx context.Context, decision string, eventChan chan<- model.AgentEvent) error {
+func (a *AgentSession) Resume(ctx context.Context, decision string, eventChan chan<- llm.AgentEvent) error {
 	ss, err := LoadSession(ctx, a.Store.RunID)
 	if err != nil {
 		return fmt.Errorf("没有找到需要恢复的任务: %v", err)
@@ -254,11 +258,18 @@ func (a *AgentSession) Resume(ctx context.Context, decision string, eventChan ch
 		fmt.Println("[用户选择]: 用户批准了操作")
 		a.Store.CurrentState = StateApproved
 
-		if !tryAcquireExecutionLock(ctx, ss.RunID, ss.StepID) {
+		acquired, lockErr := tryAcquireExecutionLock(ctx, ss.RunID, ss.StepID)
+		if lockErr != nil {
+			return fmt.Errorf("获取执行锁失败: %w", lockErr)
+		}
+		if !acquired {
 			fmt.Println("检测到该步骤已执行过，触发幂等保护，直接跳过！")
 			result = "该工具已在此前成功执行"
 		} else {
-			t := a.tools[call.Function.Name]
+			t, ok := a.tools[call.Function.Name]
+			if !ok {
+				return fmt.Errorf("恢复时找不到工具: %s", call.Function.Name)
+			}
 			result, err = t.Execute(ctx, call.Function.Arguments)
 			if err != nil {
 				result = fmt.Sprintf("工具执行失败: %v", err)
@@ -287,19 +298,31 @@ func (a *AgentSession) Resume(ctx context.Context, decision string, eventChan ch
 
 		call.Function.Arguments = newArgs
 
-		t := a.tools[call.Function.Name]
-		result, err = t.Execute(ctx, call.Function.Arguments)
-		if err != nil {
-			result = fmt.Sprintf("工具执行失败: %v", err)
+		acquired, lockErr := tryAcquireExecutionLock(ctx, ss.RunID, ss.StepID)
+		if lockErr != nil {
+			return fmt.Errorf("获取执行锁失败: %w", lockErr)
 		}
-		result = fmt.Sprintf("用户在审批时已将当前参数修改成 %s\n %s", newArgs, result)
+		if !acquired {
+			result = "该工具已在此前成功执行"
+		} else {
+			t, ok := a.tools[call.Function.Name]
+			if !ok {
+				return fmt.Errorf("恢复时找不到工具: %s", call.Function.Name)
+			}
+			result, err = t.Execute(ctx, call.Function.Arguments)
+			if err != nil {
+				result = fmt.Sprintf("工具执行失败: %v", err)
+				config.Rdb.Del(ctx, fmt.Sprintf("exec:%s:%d", ss.RunID, ss.StepID))
+			}
+			result = fmt.Sprintf("用户在审批时已将当前参数修改成 %s\n %s", newArgs, result)
+		}
 
 		a.Store.CurrentState = StateResumed
 	} else {
 		return fmt.Errorf("未知的指令，请输入 y 或 n")
 	}
 
-	a.Store.Messages = append(a.Store.Messages, model.Message{
+	a.Store.Messages = append(a.Store.Messages, llm.Message{
 		Role:       "tool",
 		Content:    result,
 		ToolCallID: call.ID,
@@ -309,7 +332,13 @@ func (a *AgentSession) Resume(ctx context.Context, decision string, eventChan ch
 	return a.loop(ctx, eventChan)
 }
 
-func (a *AgentSession) CompressHistory(messages []model.Message) []model.Message {
+func (a *AgentSession) CompressHistory(messages []llm.Message) []llm.Message {
+	if a.maxContextTokens <= 0 {
+		// MAX_CONTEXT_TOKENS is unset/invalid: do not compress on every
+		// loop iteration just because the budget reads as zero.
+		return messages
+	}
+
 	historyLen := 0
 	for _, m := range messages {
 		historyLen += (len(m.Content) + len(m.ReasoningContent)) / 3
@@ -321,13 +350,13 @@ func (a *AgentSession) CompressHistory(messages []model.Message) []model.Message
 
 	fmt.Println("[上下文]: 上下文超出窗口大小，自动开启上下文压缩...")
 
-	var compressed []model.Message
+	var compressed []llm.Message
 	compressed = append(compressed, messages[0])
 	if len(messages) > 1 && messages[1].Role == "user" {
 		compressed = append(compressed, messages[1])
 	}
 
-	compressed = append(compressed, model.Message{
+	compressed = append(compressed, llm.Message{
 		Role:    "user",
 		Content: "为节省上下文，中间的执行历史已被压缩裁剪，请基于最新的工具结果和用户初始任务作答",
 	})
@@ -343,12 +372,12 @@ func (a *AgentSession) CompressHistory(messages []model.Message) []model.Message
 	return compressed
 }
 
-func tryAcquireExecutionLock(ctx context.Context, runID string, stepID int) bool {
+func tryAcquireExecutionLock(ctx context.Context, runID string, stepID int) (bool, error) {
 	key := fmt.Sprintf("exec:%s:%d", runID, stepID)
 	success, err := config.Rdb.SetNX(ctx, key, "executed", 1*time.Hour).Result()
 	if err != nil {
 		fmt.Println("[错误] Redis 操作失败:", err)
-		return false
+		return false, err
 	}
-	return success
+	return success, nil
 }

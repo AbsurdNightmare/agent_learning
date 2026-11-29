@@ -79,3 +79,22 @@ flowchart TD
 MCP 工具：delete_file（破坏性操作，需审批）；read_file（只读操作，免审批）。
 
 审批交互：支持 approve、reject，以及高危的 modified_args（允许人类在审批时动态修改模型生成的参数）。
+
+## 本地运行注意（Windows + gojieba）
+
+项目使用 `gojieba`（cgo）。如果从 Git Bash / MSYS2 环境启动，Windows 可能先加载 Git 自带的 `mingw64\bin\libstdc++-6.dll`，与编译时使用的 MinGW 运行库 ABI 不一致，表现为首次检索时 `NewJieba` 直接崩溃（`0xc0000005`）。
+
+两种解决方式：
+
+1. 确保 `D:\mingw64\bin` 在 `PATH` 中位于 Git 的 `mingw64\bin` 之前；
+2. 或静态链接 C++ 运行库构建：
+
+```bash
+go build -ldflags "-extldflags '-static-libstdc++ -static-libgcc'" -o agent.exe .
+```
+
+## 知识库与上传
+
+- 支持 `.md` / `.txt`，目录由 `DOCS_PATH` 指定（默认 `docs`）。
+- 上传接口为 `POST /api/upload`（multipart 字段名 `file`）。设置 `UPLOAD_TOKEN` 后需带 `X-Upload-Token` 或 `Authorization: Bearer <token>`。
+- 上传会先写临时文件再原子替换，并重建分词/向量索引；文档较多时，上传耗时包含向量预计算时间。

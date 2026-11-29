@@ -1,4 +1,4 @@
-package model
+package llm
 
 type Message struct {
 	Role             string     `json:"role"`
@@ -46,11 +46,16 @@ type StreamChunk struct {
 	Usage *Usage `json:"usage,omitempty"`
 }
 
+type StreamOptions struct {
+	IncludeUsage bool `json:"include_usage,omitempty"`
+}
+
 type Request struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
-	Tools    []any     `json:"tools,omitempty"`
-	Stream   bool      `json:"stream,omitempty"`
+	Model         string         `json:"model"`
+	Messages      []Message      `json:"messages"`
+	Tools         []any          `json:"tools,omitempty"`
+	Stream        bool           `json:"stream,omitempty"`
+	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
 }
 
 type AgentEvent struct {

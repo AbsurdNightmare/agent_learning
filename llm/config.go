@@ -1,4 +1,4 @@
-package model
+package llm
 
 import (
 	"errors"
@@ -8,22 +8,22 @@ import (
 	"github.com/joho/godotenv"
 )
 
-type modelConfig struct {
+type ModelConfig struct {
 	URL   string
 	Model string
-	key   string
+	Key   string
 }
 
 type Config struct {
-	PrimaryModel  modelConfig
-	FallbackModel modelConfig
+	PrimaryModel  ModelConfig
+	FallbackModel ModelConfig
 
 	Timeout    time.Duration
 	MaxRetries int
 	MCPPath    string
 }
 
-func NewConfig(primaryModel, fallbackModel modelConfig, mcpPath string) Config {
+func NewConfig(primaryModel, fallbackModel ModelConfig, mcpPath string) Config {
 	return Config{
 		PrimaryModel:  primaryModel,
 		FallbackModel: fallbackModel,
@@ -35,12 +35,12 @@ func NewConfig(primaryModel, fallbackModel modelConfig, mcpPath string) Config {
 
 func LoadConfig() (Config, error) {
 	_ = godotenv.Load()
-	primaryModel := modelConfig{
+	primaryModel := ModelConfig{
 		os.Getenv("PRIMARY_URL"),
 		os.Getenv("PRIMARY_MODEL"),
 		os.Getenv("PRIMARY_KEY"),
 	}
-	fallbackModel := modelConfig{
+	fallbackModel := ModelConfig{
 		os.Getenv("FALLBACK_URL"),
 		os.Getenv("FALLBACK_MODEL"),
 		os.Getenv("FALLBACK_KEY"),
